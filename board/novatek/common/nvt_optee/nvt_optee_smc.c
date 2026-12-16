@@ -1,0 +1,533 @@
+#include <common.h>
+#include <command.h>
+#include <cpu_func.h>
+#include <asm/byteorder.h>
+#include <asm/io.h>
+#include <part.h>
+#include <asm/hardware.h>
+#include <linux/arm-smccc.h>
+#include <asm/nvt-common/nvt_ivot_optee.h>
+#include <asm/nvt-common/nvt_ivot_aes_smc.h>
+#include <asm/nvt-common/nvt_ivot_sha_smc.h>
+#include <asm/nvt-common/nvt_ivot_efuse_smc.h>
+#include <asm/nvt-common/nvt_ivot_rsa_smc.h>
+#include <asm/nvt-common/nvt_ivot_ecdsa_smc.h>
+#include <asm/nvt-common/nvt_common.h>
+#include <nvt_optee/nvt_ivot_optee_smc_id_def.h>
+#include <nvt_optee/nvt_optee_software_smc_id.h>          //define in optee_os/core/arch/arm/plat-novatek
+#include <nvt_optee/nvt_optee_hw_smc_id.h>                //define in optee_os/core/arch/arm/plat-novatek
+#include <nvt_optee/nvt_optee_custom_smc_id.h>            // define in optee_os/core/arch/arm/plat-novatek
+
+
+
+int nvt_ivot_l2_cache(int enable)
+{
+        struct arm_smccc_res return_val={0};
+
+	printf("l2cache:%d\n",enable);
+
+	if (enable) {
+		__arm_smccc_smc(NVT_L2CACHE_CTRL, 1, 0x00, 0x00,0x00,0x00,0x00, 0x00, &return_val, NULL);
+	} else {
+		__arm_smccc_smc(NVT_L2CACHE_CTRL, 0, 0x00, 0x00,0x00,0x00,0x00, 0x00, &return_val, NULL);
+	}
+
+	return 0;
+}
+
+int nvt_ivot_l2_aux_ctrl_cfg(unsigned long val)
+{
+	struct arm_smccc_res return_val={0};
+
+	__arm_smccc_smc(NVT_L2CACHE_AUX_CTRL, val, 0xFFF00000, 0x00,0x00,0x00,0x00, 0x00, &return_val, NULL);
+
+	return 0;
+}
+
+int nvt_ivot_actlr_smp_cfg(int enable)
+{
+	struct arm_smccc_res return_val={0};
+
+	__arm_smccc_smc(NVT_ACTLR_SMP_CFG, enable, 0x00, 0x00,0x00,0x00,0x00, 0x00, &return_val, NULL);
+
+	return 0;
+}
+
+#ifdef CONFIG_NVT_IVOT_OPTEE_SECBOOT_SUPPORT
+
+int nvt_ivot_optee_efuse_operation(NVT_SMC_EFUSE_DATA *efuse_data)
+{
+
+	unsigned long shm_addr = nvt_memory_cfg[MEMTYPE_NSMEM].addr;
+	// unsigned long shm_size = nvt_memory_cfg[MEMTYPE_NSMEM].size;
+	struct arm_smccc_res return_val = {0};
+	unsigned char* share_data= (unsigned char *)shm_addr;
+	unsigned int invalidate_size = 0;
+	NVT_SMC_EFUSE_DATA *smc_efuse_data = (NVT_SMC_EFUSE_DATA *)share_data;
+	memcpy(smc_efuse_data, efuse_data, sizeof(NVT_SMC_EFUSE_DATA));
+	smc_efuse_data->tag = SMC_EFUSE_TAG;
+	if(efuse_data->cmd == NVT_SMC_EFUSE_WRITE_KEY || efuse_data->cmd == NVT_SMC_EFUSE_COMPARE_KEY ||
+		efuse_data->cmd == NVT_SMC_EFUSE_CHECK_KEY_FIELD || efuse_data->cmd == NVT_SMC_EFUSE_READ_KEY_FIELD ||
+		efuse_data->cmd == NVT_SMC_EFUSE_LOCK_READ_KEY_FIELD || efuse_data->cmd == NVT_SMC_EFUSE_LOCK_ENGINE_READ_KEY_FIELD ||
+		efuse_data->cmd == NVT_SMC_EFUSE_TRIGGER_KEY_SET || efuse_data->cmd == NVT_SMC_EFUSE_TRNG)
+	{
+		smc_efuse_data->key_data.tag = SMC_EFUSE_KEY_TAG;
+	}
+
+	 __arm_smccc_smc(NVT_EFUSE_OPERATION, (unsigned long)share_data, 0x00, 0x00,0x00, 0x00, 0x00,0x00, &return_val, NULL);
+	if(return_val.a0 < 0)
+	{
+		printf("NVT_EFUSE_OPERATION fail (%ld)  cmd:%x\r\n",return_val.a0,smc_efuse_data->cmd);
+	}
+	//update output size
+	invalidate_size = ((sizeof(NVT_SMC_EFUSE_DATA) / CONFIG_SYS_CACHELINE_SIZE)) * CONFIG_SYS_CACHELINE_SIZE;
+	invalidate_dcache_range((unsigned long)share_data, (unsigned long)(share_data +invalidate_size));
+	memcpy(&efuse_data->key_data, &smc_efuse_data->key_data,sizeof(efuse_data->key_data));
+
+	return return_val.a0;
+
+
+}
+
+int nvt_ivot_optee_sha_operation(NVT_SMC_SHA_DATA *sha_data)
+{
+	unsigned long shm_addr = nvt_memory_cfg[MEMTYPE_NSMEM].addr;
+	unsigned long shm_size = nvt_memory_cfg[MEMTYPE_NSMEM].size;
+	unsigned int max_sha_input_size = shm_size - sizeof(NVT_SMC_SHA_DATA);
+	struct arm_smccc_res return_val = {0};
+	unsigned char* share_data = (unsigned char *)shm_addr;
+	unsigned int invalidate_size = 0;
+	int ret = 0;
+	NVT_SMC_SHA_DATA *smc_sha_data = (NVT_SMC_SHA_DATA *)share_data;
+	if(sha_data->input_data == NULL || sha_data->output_data == NULL)
+	{
+		printf("intput_data == NULL || output_data == NULl error\r\n");
+		return -1;
+	}
+	if(sha_data->input_size == 0)
+	{
+		printf("sha_data->input_size == 0 error\r\n");
+		return -1;
+	}
+
+	memcpy(smc_sha_data, sha_data, sizeof(NVT_SMC_SHA_DATA));
+	smc_sha_data->tag = SMC_SHA_TAG;
+	//allocate ctx
+	smc_sha_data->operation = NVT_SMC_SHA_OPERATION_ALLOC;
+	 __arm_smccc_smc(NVT_SHA_OPERATION, (unsigned long)share_data, 0x00, 0x00,0x00, 0x00, 0x00,0x00, &return_val, NULL);
+	if(return_val.a0 != 0)
+	{
+		printf("NVT_SMC_SHA_OPERATION_ALLOC fail (%ld)\r\n",return_val.a0);
+		return return_val.a0;
+	}
+	//flush ctx from optee
+	invalidate_size = ((sizeof(NVT_SMC_SHA_DATA) / CONFIG_SYS_CACHELINE_SIZE)) * CONFIG_SYS_CACHELINE_SIZE;
+	invalidate_dcache_range((unsigned long)share_data, (unsigned long)(share_data +invalidate_size));
+
+	//init
+	smc_sha_data->operation = NVT_SMC_SHA_OPERATION_INIT;
+	 __arm_smccc_smc(NVT_SHA_OPERATION, (unsigned long)share_data, 0x00, 0x00,0x00, 0x00, 0x00,0x00, &return_val, NULL);
+	if(return_val.a0 != 0)
+	{
+		printf("NVT_SMC_SHA_OPERATION_ALLOC fail (%ld)\r\n",return_val.a0);
+		return return_val.a0;
+	}
+
+	//update
+	unsigned int total_intput_size = sha_data->input_size;
+	unsigned int current_intput_size = 0;
+	unsigned int current_intput_offset = 0;
+	sha_data->output_size = 0;
+	smc_sha_data->input_data = (unsigned char*)((unsigned long)(share_data + sizeof(NVT_SMC_AES_DATA)));
+
+	while(1)
+	{
+		smc_sha_data->operation = NVT_SMC_SHA_OPERATION_UPDATE;
+		if(total_intput_size < max_sha_input_size)
+		{
+			current_intput_size = total_intput_size;
+		}
+		else
+		{
+			current_intput_size = max_sha_input_size;
+                }
+
+                smc_sha_data->input_size = current_intput_size;
+                memcpy(smc_sha_data->input_data, (unsigned char *)(sha_data->input_data + current_intput_offset), current_intput_size);
+                __arm_smccc_smc(NVT_SHA_OPERATION, (unsigned long )share_data, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, &return_val, NULL);
+                if(return_val.a0 != 0)
+                {
+                        printf("NVT_SMC_SHA_OPERATION_UPDATE fail (%ld)\r\n",return_val.a0);
+                        ret = -1;
+                        goto sha_operation_exit;
+                }
+                total_intput_size = total_intput_size - current_intput_size;
+                current_intput_offset = current_intput_offset + current_intput_size;
+                if(total_intput_size <=0)
+                {
+                        break;
+                }
+        }
+
+	//final
+	smc_sha_data->operation = NVT_SMC_SHA_OPERATION_FINAL;
+	smc_sha_data->output_data = (unsigned char *)((unsigned long)share_data + sizeof(NVT_SMC_AES_DATA));
+        __arm_smccc_smc(NVT_SHA_OPERATION, (unsigned long)share_data, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, &return_val, NULL);
+        if(return_val.a0 != 0)
+        {
+                printf("NVT_SMC_SHA_OPERATION_FINAL fail (%ld)\r\n",return_val.a0);
+                ret = -1;
+                goto sha_operation_exit;
+        }
+	//update output data
+	invalidate_size = ((smc_sha_data->output_size / CONFIG_SYS_CACHELINE_SIZE)) * CONFIG_SYS_CACHELINE_SIZE;
+	invalidate_dcache_range((unsigned long)smc_sha_data->output_data, (unsigned long)(smc_sha_data->output_data +invalidate_size));
+	//update output size
+	invalidate_size = ((sizeof(NVT_SMC_SHA_DATA) / CONFIG_SYS_CACHELINE_SIZE)) * CONFIG_SYS_CACHELINE_SIZE;
+	invalidate_dcache_range((unsigned long)share_data, (unsigned long)(share_data +invalidate_size));
+	if(smc_sha_data->output_size == 0)
+	{
+		printf("sha output size = 0 error\r\n");
+		ret = -1;
+                goto sha_operation_exit;
+	}
+	sha_data->output_size = smc_sha_data->output_size;
+	memcpy(sha_data->output_data, smc_sha_data->output_data, smc_sha_data->output_size);
+
+	ret = 0;
+sha_operation_exit:
+	//free
+        smc_sha_data->operation = NVT_SMC_SHA_OPERATION_FREE;
+        __arm_smccc_smc(NVT_SHA_OPERATION, (unsigned long )share_data, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, &return_val, NULL);
+        if(return_val.a0 != 0)
+        {
+                printf("NVT_SMC_SHA_OPERATION_FREE fail (%ld)\r\n",return_val.a0);
+        }
+        return ret;
+
+}
+
+int nvt_ivot_optee_ecdsa_operation(NVT_SMC_ECDSA_DATA *ecdsa_data, unsigned int key_size, unsigned int signature_size)
+{
+	unsigned long shm_addr = nvt_memory_cfg[MEMTYPE_NSMEM].addr;
+	//unsigned long shm_size = nvt_memory_cfg[MEMTYPE_NSMEM].size;
+	struct arm_smccc_res return_val = {0};
+	unsigned char* share_data;
+
+	if (key_size == 0 || signature_size == 0) {
+		printf("key_size(%u) || signature_size(%u) is zero\r\n",key_size, signature_size);
+		return -1;
+	}
+
+	if(ecdsa_data->key_pub_x == NULL || ecdsa_data->key_pub_y == NULL)
+	{
+		printf("key_pub_x addr == %hhn || key_pub_y addr= %hhn error, please check key\r\n",ecdsa_data->key_pub_x, ecdsa_data->key_pub_y);
+		return -1;
+	}
+
+	if(ecdsa_data->sign_r == NULL || ecdsa_data->sign_s == NULL)
+	{
+		printf("sign_r addr== %hhn || sign_s addr== %hhn error\r\n",ecdsa_data->sign_r, ecdsa_data->sign_s);
+		return -1;
+	}
+
+	share_data = (unsigned char *)shm_addr;
+
+	NVT_SMC_ECDSA_DATA *smc_ecdsa_data = (NVT_SMC_ECDSA_DATA *)share_data;
+	memcpy(smc_ecdsa_data, ecdsa_data, sizeof(NVT_SMC_ECDSA_DATA));
+	smc_ecdsa_data->tag = SMC_ECDSA_TAG;
+
+	smc_ecdsa_data->sign_r = (unsigned char *)((unsigned long)share_data + sizeof(NVT_SMC_ECDSA_DATA));
+	smc_ecdsa_data->sign_s = (unsigned char *)((unsigned long)smc_ecdsa_data->sign_r + (signature_size / 2));
+
+	smc_ecdsa_data->key_pub_x = (unsigned char *)((unsigned long)share_data + sizeof(NVT_SMC_ECDSA_DATA) + signature_size);
+	smc_ecdsa_data->key_pub_y = (unsigned char *)((unsigned long)smc_ecdsa_data->key_pub_x + (key_size / 2));
+	smc_ecdsa_data->src = (unsigned char *)((unsigned long)share_data + sizeof(NVT_SMC_ECDSA_DATA) + signature_size + key_size);
+	/* Setup all data to share memory */
+	memcpy(smc_ecdsa_data->sign_r, ecdsa_data->sign_r, (signature_size / 2));
+	memcpy(smc_ecdsa_data->sign_s, ecdsa_data->sign_s, (signature_size / 2));
+	memcpy(smc_ecdsa_data->key_pub_x, ecdsa_data->key_pub_x, (key_size / 2));
+	memcpy(smc_ecdsa_data->key_pub_y, ecdsa_data->key_pub_y, (key_size / 2));
+	memcpy(smc_ecdsa_data->src, ecdsa_data->src, 32);
+
+	 __arm_smccc_smc(NVT_ECDSA_OPERATION, (unsigned long)share_data, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, &return_val, NULL);
+
+	if(return_val.a0 != 0)
+	{
+		printf("NVT_SMC_ECDSA_OPERATION fail (%ld)\r\n",return_val.a0);
+		return return_val.a0;
+	}
+	ecdsa_data->result = smc_ecdsa_data->result;
+
+	return 0;
+}
+
+int nvt_ivot_optee_rsa_operation(NVT_SMC_RSA_DATA *rsa_data)
+{
+
+	unsigned long shm_addr = nvt_memory_cfg[MEMTYPE_NSMEM].addr;
+	//unsigned long shm_size = nvt_memory_cfg[MEMTYPE_NSMEM].size;
+	struct arm_smccc_res return_val = {0};
+	unsigned char* share_data = (unsigned char *)shm_addr;
+	unsigned int invalidate_size = 0;
+	int ret = 0;
+	NVT_SMC_RSA_DATA *smc_rsa_data = (NVT_SMC_RSA_DATA *)share_data;
+	if(rsa_data->n_key == NULL || rsa_data->ed_key== NULL)
+	{
+		printf("n_key addr == %hhn || ed_key addr= %hhn error, please check key\r\n",rsa_data->n_key,rsa_data->ed_key);
+		return -1;
+	}
+	if(rsa_data->input_data == NULL || rsa_data->output_data == NULL)
+	{
+		printf("intput_data addr== %hhn || output_data addr== %hhn error\r\n",rsa_data->input_data,rsa_data->output_data);
+		return -1;
+	}
+	if(rsa_data->n_key_size != rsa_data->input_size || rsa_data->n_key_size == 0 ||
+		rsa_data->ed_key_size == 0 || rsa_data->input_size == 0)
+	{
+		printf("someboby size == 0 error, or  n key size == input data size error\r\n");
+		printf("rsa_data->n_key_size:%d rsa_data->input_size:%d rsa_data->ed_key_size:%d, error\r\n",
+		rsa_data->n_key_size, rsa_data->input_size,rsa_data->ed_key_size);
+		return -1;
+	}
+
+	memcpy(smc_rsa_data, rsa_data, sizeof(NVT_SMC_RSA_DATA));
+	smc_rsa_data->tag = SMC_RSA_TAG;
+	smc_rsa_data->n_key = (unsigned char *)((unsigned long)share_data + sizeof(NVT_SMC_RSA_DATA));
+	smc_rsa_data->ed_key = (unsigned char *)((unsigned long)share_data + sizeof(NVT_SMC_RSA_DATA) + rsa_data->n_key_size);
+	memcpy(smc_rsa_data->n_key, rsa_data->n_key, rsa_data->n_key_size);
+	memcpy(smc_rsa_data->ed_key, rsa_data->ed_key, rsa_data->ed_key_size);
+	//rsa open
+	smc_rsa_data->operation = NVT_SMC_RSA_OPERATION_OPEN;
+	 __arm_smccc_smc(NVT_RSA_OPERATION, (unsigned long)share_data, 0x00, 0x00,0x00, 0x00, 0x00,0x00, &return_val, NULL);
+	if(return_val.a0 != 0)
+	{
+		printf("NVT_SMC_RSA_OPERATION_OPEN fail (%ld)\r\n",return_val.a0);
+		return return_val.a0;
+	}
+	// rsa update
+	unsigned int total_intput_size = rsa_data->input_size;
+	unsigned int current_intput_size=0;
+	unsigned int current_output_offset=0;
+	unsigned int current_intput_offset=0;
+	while(1)
+	{
+		smc_rsa_data->operation = NVT_SMC_RSA_OEPRATION_UPDATE;
+		smc_rsa_data->input_data = (unsigned char*)((unsigned long)share_data + sizeof(NVT_SMC_RSA_DATA));
+		if(total_intput_size < rsa_data->n_key_size)
+		{
+			current_intput_size = total_intput_size;
+			memset(smc_rsa_data->input_data,0,rsa_data->n_key_size);//intput size should be n key size, need pending 0
+		}
+		else
+		{
+			current_intput_size = rsa_data->n_key_size;
+		}
+		smc_rsa_data->input_size = rsa_data->n_key_size; //always be equal to n key size
+		memcpy(smc_rsa_data->input_data, (unsigned char *)(rsa_data->input_data + current_intput_offset), current_intput_size);
+		smc_rsa_data->output_data = (unsigned char *)((unsigned long)share_data + sizeof(NVT_SMC_RSA_DATA));
+		__arm_smccc_smc(NVT_RSA_OPERATION, (unsigned long )share_data, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, &return_val, NULL);
+		if(return_val.a0 != 0)
+		{
+			printf("NVT_SMC_RSA_OEPRATION_UPDATE fail (%ld)\r\n",return_val.a0);
+			ret = -1;
+			goto rsa_operation_exit;
+		}
+
+		invalidate_size = ((smc_rsa_data->input_size / CONFIG_SYS_CACHELINE_SIZE)) * CONFIG_SYS_CACHELINE_SIZE;
+		invalidate_dcache_range((unsigned long)smc_rsa_data->output_data, (unsigned long)(smc_rsa_data->output_data +invalidate_size));
+		memcpy((unsigned char *)(rsa_data->output_data + current_output_offset), (unsigned char *)smc_rsa_data->output_data, smc_rsa_data->input_size);
+		total_intput_size = total_intput_size - current_intput_size;
+		current_output_offset = current_output_offset + current_intput_size;
+		current_intput_offset = current_intput_offset + current_intput_size;
+		if(total_intput_size <=0)
+		{
+			break;
+		}
+	}
+
+rsa_operation_exit:
+
+	//free
+	smc_rsa_data->operation = NVT_SMC_RSA_OPERATION_CLOSE;
+	__arm_smccc_smc(NVT_RSA_OPERATION, (unsigned long )share_data, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, &return_val, NULL);
+	if(return_val.a0 != 0)
+	{
+		printf("NVT_SMC_RSA_OPERATION_FREE fail (%ld)\r\n",return_val.a0);
+	}
+	return ret;
+}
+
+int nvt_ivot_optee_aes_operation(NVT_SMC_AES_DATA *aes_data)
+{
+
+	unsigned long shm_addr = nvt_memory_cfg[MEMTYPE_NSMEM].addr;
+	unsigned long shm_size = nvt_memory_cfg[MEMTYPE_NSMEM].size;
+	unsigned int max_aes_input_size = shm_size - sizeof(NVT_SMC_AES_DATA);
+	struct arm_smccc_res return_val ={0};
+	unsigned char* share_data = (unsigned char *)shm_addr;
+	unsigned int invalidate_size = 0;
+	int ret = 0;
+	NVT_SMC_AES_DATA *smc_aes_data= (NVT_SMC_AES_DATA *)share_data;
+
+	if(aes_data->input_data == NULL || aes_data->output_data == NULL)
+	{
+		printf("intput_data == NULL || output_data == NULL error\r\n");
+		return -1;
+
+	}
+	if(aes_data->key_buf == NULL && aes_data->efuse_field==-1)
+	{
+		printf("aes_data->key_buf == NULL && aes_data->efuse_field==-1 are fail, please check using efuse key or buffer key\r\n");
+		return -1;
+	}
+	memcpy(smc_aes_data, aes_data, sizeof(NVT_SMC_AES_DATA));
+	smc_aes_data->tag = SMC_AES_TAG;
+
+	//allocate ctx
+	smc_aes_data->operation = NVT_SMC_AES_OPERATION_ALLOC;
+	 __arm_smccc_smc(NVT_AES_OPERATION, (unsigned long)share_data, 0x00, 0x00,0x00, 0x00, 0x00,0x00, &return_val, NULL);
+	if(return_val.a0 != 0)
+	{
+		printf("NVT_SMC_AES_OPERATION_ALLOC fail (%ld)\r\n",return_val.a0);
+		return return_val.a0;
+	}
+	invalidate_size = ((sizeof(NVT_SMC_AES_DATA) / CONFIG_SYS_CACHELINE_SIZE)) * CONFIG_SYS_CACHELINE_SIZE;
+	invalidate_dcache_range((unsigned long)share_data, (unsigned long)(share_data +invalidate_size));
+
+	//cipher init
+	smc_aes_data->operation = NVT_SMC_AES_OPERATION_INIT;
+	smc_aes_data->key_buf =(unsigned char *)(share_data + sizeof(NVT_SMC_AES_DATA));
+	if(aes_data->efuse_field == -1)
+	{
+		if(aes_data->key_size < 16)
+		{
+			printf("aes_data->key_size toot small(%d)\r\n",aes_data->key_size);
+			ret = -1;
+			goto aes_operation_exit;
+		}
+		memcpy(smc_aes_data->key_buf, aes_data->key_buf, aes_data->key_size);
+	}
+
+	 __arm_smccc_smc(NVT_AES_OPERATION, (unsigned long )share_data, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, &return_val, NULL);
+	if(return_val.a0 != 0)
+	{
+		printf("NVT_SMC_AES_OPERATION_INIT fail (%ld)\r\n",return_val.a0);
+		ret = -1;
+		goto aes_operation_exit;
+	}
+
+	// update
+	unsigned int total_intput_size = aes_data->input_size;
+	unsigned int current_intput_size = 0;
+	unsigned int current_output_offset = 0;
+	unsigned int current_intput_offset = 0;
+	aes_data->output_size = 0;
+	if(total_intput_size & 0xf)
+	{
+		printf("aes intput size (%d) need alignment 16\r\n",total_intput_size);
+		ret = -1;
+		goto aes_operation_exit;
+	}
+
+	smc_aes_data->input_data = (unsigned char*)((unsigned long)(share_data + sizeof(NVT_SMC_AES_DATA)));
+	smc_aes_data->output_data = (unsigned char *)((unsigned long)(share_data + sizeof(NVT_SMC_AES_DATA)));
+
+	while(1)
+	{
+		smc_aes_data->operation = NVT_SMC_AES_OPERATION_UPDATE;
+		if(total_intput_size < max_aes_input_size)
+		{
+			current_intput_size = total_intput_size;
+		}
+		else
+		{
+			current_intput_size = max_aes_input_size;
+		}
+
+		smc_aes_data->input_size = current_intput_size;
+		memcpy(smc_aes_data->input_data, (unsigned char *)(aes_data->input_data + current_intput_offset), current_intput_size);
+		smc_aes_data->output_size = current_intput_size;//  input size should be equal to output size
+
+		__arm_smccc_smc(NVT_AES_OPERATION, (unsigned long )share_data, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, &return_val, NULL);
+		if(return_val.a0 != 0)
+		{
+			printf("NVT_SMC_AES_OPERATION_UPDATE fail (%ld)\r\n",return_val.a0);
+			ret = -1;
+			goto aes_operation_exit;
+		}
+
+		invalidate_size = ((smc_aes_data->output_size / CONFIG_SYS_CACHELINE_SIZE)) * CONFIG_SYS_CACHELINE_SIZE;
+		invalidate_dcache_range((unsigned long)smc_aes_data->output_data, (unsigned long)(smc_aes_data->output_data +invalidate_size));
+		memcpy((unsigned char *)(aes_data->output_data + current_output_offset), (unsigned char *)smc_aes_data->output_data, smc_aes_data->output_size);
+		aes_data->output_size = aes_data->output_size + current_intput_size;
+		total_intput_size = total_intput_size - current_intput_size;
+		current_output_offset = current_output_offset + current_intput_size;
+		current_intput_offset = current_intput_offset + current_intput_size;
+		if(total_intput_size <=0)
+		{
+			break;
+		}
+	}
+
+	//final
+	smc_aes_data->operation = NVT_SMC_AES_OPERATION_FINAL;
+	__arm_smccc_smc(NVT_AES_OPERATION, (unsigned long)share_data, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, &return_val, NULL);
+	if(return_val.a0 != 0)
+	{
+		printf("NVT_SMC_AES_OPERATION_FINAL fail (%ld)\r\n",return_val.a0);
+		ret = -1;
+		goto aes_operation_exit;
+	}
+	ret = 0;
+aes_operation_exit:
+
+	//free
+	smc_aes_data->operation = NVT_SMC_AES_OPERATION_FREE;
+	__arm_smccc_smc(NVT_AES_OPERATION, (unsigned long )share_data, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, &return_val, NULL);
+	if(return_val.a0 != 0)
+	{
+		printf("NVT_SMC_AES_OPERATION_FREE fail (%ld)\r\n",return_val.a0);
+	}
+	return ret;
+}
+#endif
+
+#if defined(CONFIG_SUPPORT_EMMC_RPMB) && defined(CONFIG_SUPPORT_EMMC_RPMB_AUTO_PROGRAM_KEY)
+int nvt_get_rpmb_key(unsigned int *mmc_cid, void *keybuf)
+{
+	struct arm_smccc_res return_val = {0};
+	struct CID_DATA {
+		uint8_t cid[64];
+	};
+	unsigned long shm_addr = nvt_memory_cfg[MEMTYPE_NSMEM].addr;
+	unsigned long shm_size = nvt_memory_cfg[MEMTYPE_NSMEM].size;
+	int i = 0;
+	int ret = -1;
+
+	uint64_t *arr = (uint64_t *)keybuf;
+
+	struct CID_DATA *driver_data = (struct CID_DATA *)shm_addr;
+	snprintf(driver_data->cid, 63, "%x%x%x%x", mmc_cid[0], mmc_cid[1], mmc_cid[2], mmc_cid[3]);
+
+	//a0: for smc cmd,   a2: for share memory , others not use
+	__arm_smccc_smc(NVT_GET_SMC_RPMB, 0x00, shm_addr, 0x00, 0x00, 0x00, 0x00, 0x00, &return_val, NULL);
+
+	arr[0] = return_val.a0;
+	arr[1] = return_val.a1;
+	arr[2] = return_val.a2;
+	arr[3] = return_val.a3;
+
+	if(return_val.a0 == 0 && return_val.a1 == 0 &&
+		return_val.a2 == 0 && return_val.a3 == 0) {
+		printf("NO smc right for rpmb!\r\n");
+	} else {
+		ret = 0;
+	}
+
+	return ret;
+}
+#endif
+
+
+
