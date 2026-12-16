@@ -1,0 +1,17 @@
+#if ARCH_NOVATEK
+
+config PINCTRL_NTK
+	depends on PINCTRL_GENERIC
+	bool
+
+config PINCTRL_NS02302
+	bool "Novatek NS02302 pin control"
+	depends on PINCTRL_GENERIC && TARGET_NS02302_A64
+	select PINCTRL_NTK
+
+config PINCTRL_NS02501
+	bool "Novatek NS02501 pin control"
+	depends on PINCTRL_GENERIC && TARGET_NS02501
+	select PINCTRL_NTK
+
+#endif
